@@ -472,6 +472,21 @@ function normalizeTemplateVars<T extends string | undefined>(text: T): T {
   return text.replace(/\{\{\s*_\.\s*([^}]+?)\s*\}\}/g, '{{$1}}') as T;
 }
 
+/**
+ * A parameter's concrete value from the spec, if it has one: its schema
+ * `default`, the parameter's `example`, its first `examples` entry, or the
+ * schema's `example`. Undefined when the spec gives none.
+ */
+function paramExampleValue(p: any): string | undefined {
+  const firstExample = isPlainObject(p?.examples)
+    ? Object.values<any>(p.examples).find((e) => e && e.value !== undefined)?.value
+    : undefined;
+  const candidates = [p?.schema?.default, p?.example, firstExample, p?.schema?.example];
+  const v = candidates.find((c) => c !== undefined && c !== null && String(c) !== "");
+  if (v === undefined) return undefined;
+  return normalizeTemplateVars(isPlainObject(v) || Array.isArray(v) ? JSON.stringify(v) : String(v));
+}
+
 function tableValueFromSchema(schema: any): string {
   if (schema && schema.default !== undefined) {
     const v = schema.default;
@@ -592,9 +607,16 @@ const endpointToVoidenFileContent = async (ep: EndpointNode, doc: OpenAPIDocumen
   // path-table row for each one was never being generated at all: every
   // `in: "path"` parameter was silently dropped, regardless of how many a
   // given operation had.
+  // The value is the spec's default or example. With neither, it is
+  // `{{name}}` rather than the "—" placeholder: "—" was sent as the value
+  // (`/users/%E2%80%94`), while an unresolved `{{name}}` is caught before
+  // sending and prompts the user to set it.
   const pathParams = (ep.parameters || [])
     .filter((p) => p.in === "path")
-    .map((p) => [p.name, tableValueFromSchema(p.schema), p.description || "—"] as [string, string, string]);
+    .map((p) => {
+      const value = paramExampleValue(p) ?? `{{${p.name}}}`;
+      return [p.name, value, p.description || "—"] as [string, string, string];
+    });
 
   if (pathParams.length) {
     blocks.push(helpers.createPathParamsTableNode(pathParams));
