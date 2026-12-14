@@ -1,5 +1,15 @@
 [
   {
+    "version": "v1.0.9",
+    "date": "14/12/2026",
+    "title": "Path Param Placeholders",
+    "changes": {
+      "Fixed": [
+        "Path params use the spec example or {{name}} instead of a dash"
+      ]
+    }
+  },
+  {
     "version": "v1.0.8",
     "date": "03/11/2026",
     "title": "JSON Mock Response Preview",
