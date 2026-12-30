@@ -141,6 +141,17 @@ export const createOpenApiSpecLink = (context: ExtendedPluginContextExplicit) =>
                         "data-is-external": attributes.isExternal ? "true" : "false",
                     }),
                 },
+                // Which operation of the spec this request came from ("GET /pets"), used by sync.
+                operation: {
+                    default: null,
+                    parseHTML: (element) => element.getAttribute("data-operation"),
+                    renderHTML: (attributes) => (attributes.operation ? { "data-operation": attributes.operation } : {}),
+                },
+                operationId: {
+                    default: null,
+                    parseHTML: (element) => element.getAttribute("data-operation-id"),
+                    renderHTML: (attributes) => (attributes.operationId ? { "data-operation-id": attributes.operationId } : {}),
+                },
             };
         },
 
