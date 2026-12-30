@@ -1,5 +1,3 @@
-import { validateOpenAPI } from "./openapiValidationEngine";
-
 export interface OpenAPIValidation {
   specFilePath?: string;
   specFilename?: string;
@@ -10,6 +8,8 @@ export interface OpenAPIValidationResult {
   passed: boolean;
   errors: ValidationError[];
   warnings: ValidationWarning[];
+  /** True when the spec has no operation for the request, which is not a broken contract as such. */
+  notInSpec?: boolean;
   validatedAgainst: {
     path: string;
     method: string;
@@ -89,3 +89,12 @@ export function extractOpenAPIValidationFromDoc(doc: any): OpenAPIValidation | n
   return validation;
 }
 
+/** The value of a JSON body that is still text. Anything else is returned as it is. */
+export function parseBody(body: unknown, contentType: string | null | undefined): any {
+  if (typeof body !== 'string' || !/json/i.test(contentType ?? '')) return body
+  try {
+    return JSON.parse(body)
+  } catch {
+    return body
+  }
+}

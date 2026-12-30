@@ -1,4 +1,4 @@
-import { ExtendedPluginContextExplicit } from '../plugin';
+import type { ExtendedPluginContextExplicit } from '../plugin';
 import type {
   OpenAPIValidation,
   OpenAPIValidationResult,
@@ -44,51 +44,24 @@ function normalizeValidatedAgainst(data: any): { path: string; method: string; o
   };
 }
 
-export async function validateOpenAPI(
-  validation: OpenAPIValidation,
-  context: OpenAPIValidationContext,
-  pluginContext: ExtendedPluginContextExplicit
-): Promise<OpenAPIValidationResult> {
+/** Validates one request and its response against a spec that is already loaded. */
+export function validateAgainstSpec(spec: any, context: OpenAPIValidationContext): OpenAPIValidationResult {
   const errors: ValidationError[] = [];
   const warnings: ValidationWarning[] = [];
 
   try {
-    // Load OpenAPI spec
-    const spec = await loadOpenAPISpec(validation, pluginContext);
-    if (!spec) {
-      errors.push({
-        type: 'schema',
-        message: 'Failed to load OpenAPI specification',
-      });
-      return {
-        passed: false,
-        errors,
-        warnings,
-        validatedAgainst: normalizeValidatedAgainst({
-          path: '',
-          method: '',
-        }),
-      };
-    }
-
-    console.log('[OpenAPI Validation] Loaded spec successfully');
-
-    // Get base path from spec for proper path normalization
-    const basePath = getBasePath(spec);
-
-    // Find matching operation in the spec
     const operation = findOperation(spec, context);
 
-    if (!operation || operation._notFound) {
-      const available = operation?.availablePaths ? ` — spec defines: ${operation.availablePaths}` : '';
+    if (operation._notFound) {
       errors.push({
         type: 'schema',
-        message: `No matching operation found for ${context.request.method} ${context.request.path}${available}`,
+        message: `No matching operation found for ${context.request.method} ${context.request.path} — spec defines: ${operation.availablePaths}`,
       });
       return {
         passed: false,
         errors,
         warnings,
+        notInSpec: true,
         validatedAgainst: normalizeValidatedAgainst({
           path: context.request.path,
           method: context.request.method,
@@ -96,23 +69,15 @@ export async function validateOpenAPI(
       };
     }
 
-    console.log('[OpenAPI Validation] Found operation:', operation.path, operation.method);
-
     // VALIDATE REQUEST
-    validateRequestParameters(operation, context.request, spec, basePath, errors, warnings);
+    validateRequestParameters(operation, context.request, spec, errors, warnings);
     validateRequestBody(operation, context.request, spec, errors, warnings);
 
     // VALIDATE RESPONSE
     validateStatusCode(operation, context.response.status, errors);
-    validateContentType(operation, context.response, errors, warnings);
+    validateContentType(operation, context.response, spec, warnings);
     validateResponseSchema(operation, context.response, spec, errors, warnings);
     validateResponseHeaders(operation, context.response, spec, errors, warnings);
-
-    console.log('[OpenAPI Validation] Validation complete:', {
-      passed: errors.length === 0,
-      errors: errors.length,
-      warnings: warnings.length,
-    });
 
     return {
       passed: errors.length === 0,
@@ -130,16 +95,43 @@ export async function validateOpenAPI(
       type: 'schema',
       message: `Validation error: ${error.message || String(error)}`,
     });
+    return { passed: false, errors, warnings, validatedAgainst: { path: '', method: '' } };
+  }
+}
+
+export async function validateOpenAPI(
+  validation: OpenAPIValidation,
+  context: OpenAPIValidationContext,
+  pluginContext: ExtendedPluginContextExplicit
+): Promise<OpenAPIValidationResult> {
+  const spec = await loadOpenAPISpec(validation, pluginContext);
+  if (!spec) {
     return {
       passed: false,
-      errors,
-      warnings,
-      validatedAgainst: {
-        path: '',
-        method: '',
-      },
+      errors: [{ type: 'schema', message: 'Failed to load OpenAPI specification' }],
+      warnings: [],
+      validatedAgainst: normalizeValidatedAgainst({ path: '', method: '' }),
     };
   }
+  return validateAgainstSpec(spec, context);
+}
+
+const HTTP_METHODS = ['get', 'put', 'post', 'delete', 'options', 'head', 'patch', 'trace'];
+
+export interface SpecOperation {
+  method: string;
+  path: string;
+  operationId?: string;
+}
+
+/** Every operation the spec describes, in the order it lists them. */
+export function listOperations(spec: any): SpecOperation[] {
+  return Object.entries<any>(spec?.paths ?? {}).flatMap(([path, rawItem]) => {
+    const item = resolveSchema(rawItem, spec) ?? {};
+    return Object.keys(item)
+      .filter((key) => HTTP_METHODS.includes(key))
+      .map((key) => ({ method: key.toUpperCase(), path, operationId: item[key]?.operationId }));
+  });
 }
 
 /**
@@ -156,7 +148,6 @@ async function loadOpenAPISpec(validation: OpenAPIValidation, pluginContext: Ext
     let content: string | null = null;
 
     if (isUrl) {
-      console.log('[OpenAPI Validation] Fetching spec from URL:', validation.specFilePath);
       const response = await fetch(validation.specFilePath);
       if (!response.ok) {
         throw new Error(`Failed to fetch spec from URL: ${response.status} ${response.statusText}`);
@@ -172,13 +163,11 @@ async function loadOpenAPISpec(validation: OpenAPIValidation, pluginContext: Ext
         if (projectRoot) {
           const joined = await (window as any).electron?.utils?.pathJoin?.(projectRoot, finalPath);
           finalPath = joined ?? `${projectRoot.replace(/\\/g, '/').replace(/\/$/, '')}/${finalPath.replace(/\\/g, '/').replace(/^\//, '')}`;
-          console.log('[OpenAPI Validation] Resolved relative path:', validation.specFilePath, '->', finalPath);
         } else {
           console.warn('[OpenAPI Validation] No active project, cannot resolve relative path:', finalPath);
         }
       }
 
-      console.log('[OpenAPI Validation] Reading spec from file:', finalPath);
       content = await pluginContext.files?.read(finalPath) ?? null;
     }
 
@@ -192,7 +181,6 @@ async function loadOpenAPISpec(validation: OpenAPIValidation, pluginContext: Ext
       validation.specFilePath.endsWith('.yaml') ||
       validation.specFilePath.endsWith('.yml');
 
-    console.log('[OpenAPI Validation] File type:', isYaml ? 'YAML' : 'JSON');
 
     if (isYaml) {
       return parseYAML(content);
@@ -231,50 +219,25 @@ export function parseYAML(yamlContent: string): any {
 }
 
 
-/**
- * Extract the base path from OpenAPI servers
- */
-function getBasePath(spec: any): string {
-  if (!spec.servers || !Array.isArray(spec.servers) || spec.servers.length === 0) {
-    return '';
-  }
-
-  try {
-    const serverUrl = spec.servers[0].url;
-    const url = new URL(serverUrl);
-    // Return the pathname from the server URL (e.g., "/api" from "http://localhost:3000/api")
-    return url.pathname === '/' ? '' : url.pathname;
-  } catch (e) {
-    // If URL parsing fails, try to extract path-only base
-    const serverUrl = spec.servers[0].url;
-    if (serverUrl.startsWith('/')) {
-      return serverUrl;
-    }
-    return '';
-  }
+/** The path prefix of each server, plus '' for an API served somewhere the spec doesn't list. */
+function getBasePaths(servers: any): string[] {
+  const basePaths = (Array.isArray(servers) ? servers : []).map((server) => {
+    const url = String(server?.url ?? '').replace(/{([^}]+)}/g, (match, name) => server.variables?.[name]?.default ?? match);
+    const path = url.replace(/^[a-z][a-z\d+.-]*:\/\/[^/]*/i, '').split(/[?#]/)[0].replace(/\/+$/, '');
+    return path.startsWith('/') ? path : '';
+  });
+  return [...new Set([...basePaths, ''])];
 }
 
-/**
- * Normalize a request path by removing the base path
- */
-function normalizePath(fullPath: string, basePath: string): string {
-  if (!basePath || basePath === '/') {
-    return fullPath;
-  }
-
-  // Remove base path from the beginning
-  if (fullPath.startsWith(basePath)) {
-    const normalized = fullPath.substring(basePath.length);
-    // Ensure it starts with /
-    return normalized.startsWith('/') ? normalized : '/' + normalized;
-  }
-
-  return fullPath;
+/** The path without the base path, or null when it is not under it. */
+function removeBasePath(fullPath: string, basePath: string): string | null {
+  if (!basePath) return fullPath;
+  if (fullPath === basePath) return '/';
+  return fullPath.startsWith(basePath + '/') ? fullPath.slice(basePath.length) : null;
 }
 
 /**
  * Find matching operation in OpenAPI spec
- * NOW PROPERLY HANDLES BASE PATHS FROM SERVER URLs
  */
 function normalizeMatcher(p: string): string {
   // Ensure leading slash, strip trailing slash (except root)
@@ -283,13 +246,30 @@ function normalizeMatcher(p: string): string {
   return p;
 }
 
+/** Matches a request path against a spec path, capturing each {parameter}. */
 function buildPathRegex(specPath: string): RegExp {
-  // Escape all regex special chars first, then replace escaped braces back for path params
-  const escaped = specPath.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, (c) =>
-    c === '{' || c === '}' ? c : '\\' + c
-  );
-  const pattern = escaped.replace(/{[^}]+}/g, '[^/]+');
+  const pattern = specPath
+    .split(/({[^}]+})/)
+    .map((part) => {
+      if (/^{[^}]+}$/.test(part)) return '([^/]+)';
+      // A request path is percent-encoded; the spec's may not be.
+      return encodeURI(part).replace(/%25/g, '%').replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&');
+    })
+    .join('');
   return new RegExp(`^${pattern}$`);
+}
+
+/** Sorts paths with fixed text before {parameters}: "/users/me", then "/users/{id}", then "/{a}/{b}". */
+function pathOrder(specPath: string): string {
+  return specPath.split('/').map((part) => (part.includes('{') ? (part.startsWith('{') && part.endsWith('}') ? '2' : '1') : '0')).join('');
+}
+
+function safeDecode(text: string): string {
+  try {
+    return decodeURIComponent(text);
+  } catch {
+    return text;
+  }
 }
 
 function findOperation(spec: any, context: OpenAPIValidationContext): any {
@@ -310,69 +290,83 @@ function findOperation(spec: any, context: OpenAPIValidationContext): any {
   // Strip query string if it leaked into the path
   if (targetPath.includes('?')) targetPath = targetPath.split('?')[0];
 
-  const basePath = getBasePath(spec);
-  const normalizedPath = normalizeMatcher(normalizePath(targetPath, basePath));
+  const matches: { path: string; order: string; item: any; values: string[] }[] = [];
+  for (const [path, rawItem] of Object.entries<any>(paths)) {
+    const item = resolveSchema(rawItem, spec);
+    const operation = item?.[method];
+    if (!operation) continue;
 
-  // 1. Exact match
-  const exactItem = paths[normalizedPath] as any;
-  if (exactItem?.[method]) {
-    console.log('[OpenAPI Validation] Exact match found:', normalizedPath);
-    return {
-      path: normalizedPath,
-      method: method.toUpperCase(),
-      operationId: exactItem[method].operationId,
-      spec: exactItem[method],
-    };
-  }
-
-  // 2. Path-parameter pattern match
-  for (const [specPath, pathItem] of Object.entries(paths)) {
-    if (!pathItem || typeof pathItem !== 'object') continue;
-    if (!(pathItem as any)[method]) continue;
-
-    if (buildPathRegex(normalizeMatcher(specPath)).test(normalizedPath)) {
-      console.log('[OpenAPI Validation] Pattern match found:', specPath);
-      return {
-        path: specPath,
-        method: method.toUpperCase(),
-        operationId: (pathItem as any)[method].operationId,
-        spec: (pathItem as any)[method],
-      };
+    const regex = buildPathRegex(normalizeMatcher(path));
+    const basePaths = getBasePaths(operation.servers ?? item.servers ?? spec.servers);
+    for (const [index, basePath] of basePaths.entries()) {
+      const requestPath = removeBasePath(targetPath, basePath);
+      const match = requestPath === null ? null : regex.exec(normalizeMatcher(requestPath));
+      if (!match) continue;
+      // A path under one of the servers beats one that only matches without a server.
+      const rank = basePath || index < basePaths.length - 1 ? '0' : '1';
+      matches.push({ path, order: rank + pathOrder(path), item, values: match.slice(1) });
+      break;
     }
   }
 
-  const availablePaths = Object.keys(paths).join(', ') || '(none)';
-  console.warn('[OpenAPI Validation] No matching operation found for', method.toUpperCase(), normalizedPath);
-  console.warn('[OpenAPI Validation] Available paths:', availablePaths);
-  return { _notFound: true, availablePaths };
+  const [best] = matches.sort((a, b) => (a.order < b.order ? -1 : a.order > b.order ? 1 : 0));
+  if (!best) return { _notFound: true, availablePaths: Object.keys(paths).join(', ') || '(none)' };
+
+  const operation = best.item[method];
+  const names = [...best.path.matchAll(/{([^}]+)}/g)].map((match) => match[1]);
+  return {
+    path: best.path,
+    method: method.toUpperCase(),
+    operationId: operation.operationId,
+    spec: operation,
+    parameters: mergeParameters(best.item.parameters, operation.parameters, spec),
+    pathValues: new Map(names.map((name, index) => [name, safeDecode(best.values[index])])),
+  };
 }
+
+/** An operation's parameters: those of its path, unless the operation declares the same one itself. */
+function mergeParameters(fromPath: any, fromOperation: any, spec: any): any[] {
+  const byKey = new Map<string, any>();
+  for (const raw of [...(fromPath ?? []), ...(fromOperation ?? [])]) {
+    const param = resolveSchema(raw, spec);
+    byKey.set(`${param?.in} ${param?.name}`, param);
+  }
+  return [...byKey.values()].filter((param) => param?.name && param?.in);
+}
+
+/** The spec's description of a response with this status, or undefined. */
+function findResponse(operation: any, status: number, spec: any): any {
+  const responses = operation.spec.responses || {};
+  const code = String(status);
+  return resolveSchema(
+    responses[code] || responses[code[0] + 'XX'] || responses[code[0] + 'xx'] || responses.default,
+    spec,
+  );
+}
+
 /**
  * Resolve schema references ($ref)
  */
 function resolveSchema(schema: any, spec: any): any {
-  if (!schema || !schema.$ref) {
-    return schema;
-  }
+  const seen = new Set<string>();
+  while (typeof schema?.$ref === 'string' && !seen.has(schema.$ref)) {
+    seen.add(schema.$ref);
+    if (!schema.$ref.startsWith('#/')) return schema;
 
-  const ref = schema.$ref;
-
-  if (ref.startsWith('#/')) {
-    const parts = ref.substring(2).split('/');
     let resolved = spec;
-
-    for (const part of parts) {
-      if (resolved && typeof resolved === 'object') {
-        resolved = resolved[part];
-      } else {
-        console.warn('[OpenAPI Validation] Failed to resolve $ref:', ref);
-        return schema;
-      }
+    for (const part of schema.$ref.slice(2).split('/')) {
+      // "/" and "~" in a name are written as "~1" and "~0".
+      resolved = resolved?.[safeDecode(part).replace(/~1/g, '/').replace(/~0/g, '~')];
     }
-
-    return resolved || schema;
+    if (!resolved) return schema;
+    schema = resolved;
   }
-
   return schema;
+}
+
+/** A schema's types: OpenAPI 3.1 allows a list, such as ["string", "null"]. */
+function schemaTypes(schema: any): string[] {
+  return schema.type === undefined ? [] : [].concat(schema.type);
 }
 
 /**
@@ -387,20 +381,80 @@ function validateUnified(
   errors: ValidationError[],
   warnings: ValidationWarning[]
 ): void {
-  // Resolve $ref if present
-  if (schema && schema.$ref) {
-    schema = resolveSchema(schema, spec);
-  }
+  const resolved = resolveSchema(schema, spec);
+  if (!resolved || typeof resolved !== 'object') return;
 
-  if (!schema) {
+  // A schema that leads back to itself for the same value adds nothing to check.
+  const paths = inProgress.get(resolved) ?? new Set<string>();
+  if (paths.has(path)) return;
+  inProgress.set(resolved, paths.add(path));
+  try {
+    validateValue(resolved, data, path, spec, errors, warnings);
+  } finally {
+    paths.delete(path);
+  }
+}
+
+/** The values each schema is being checked against right now, by path. */
+const inProgress = new WeakMap<object, Set<string>>();
+
+/** Unicode patterns such as \p{L} need the "u" flag, which refuses some older patterns. */
+function toRegExp(pattern: string): RegExp {
+  try {
+    return new RegExp(pattern, 'u');
+  } catch {
+    return new RegExp(pattern);
+  }
+}
+
+function matchesPattern(pattern: string, text: string): boolean {
+  try {
+    return toRegExp(pattern).test(text);
+  } catch {
+    return false;
+  }
+}
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object' || Array.isArray(a) !== Array.isArray(b)) return false;
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => Object.hasOwn(b, key) && sameValue((a as any)[key], (b as any)[key]));
+}
+
+/** Whether a value matches, or the warnings about extra fields when those are all that keeps it from matching. */
+type SchemaMatch = boolean | ValidationWarning[];
+
+function matchSchema(schema: any, data: any, path: string, spec: any): SchemaMatch {
+  const errors: ValidationError[] = [];
+  const warnings: ValidationWarning[] = [];
+  validateUnified(schema, data, path, spec, errors, warnings);
+  if (errors.length > 0) return false;
+  const extraFields = warnings.filter(({ type }) => type === 'extra-field');
+  return extraFields.length > 0 ? extraFields : true;
+}
+
+function validateValue(
+  schema: any,
+  data: any,
+  path: string,
+  spec: any,
+  errors: ValidationError[],
+  warnings: ValidationWarning[]
+): void {
+  if (schema.$ref) {
+    warnings.push({ type: 'missing-field', message: `Could not resolve $ref: ${schema.$ref}, so ${path} was not checked`, path });
     return;
   }
 
-  // Handle nullable - null is explicitly allowed
+  const types = schemaTypes(schema);
+
+  // Handle null
   if (data === null) {
-    if (schema.nullable === true) {
+    if (schema.nullable === true || types.includes('null') || schema.enum?.includes(null) || schema.const === null) {
       return; // null is allowed
-    } else {
+    }
+    if (types.length > 0 || schema.enum || schema.const !== undefined) {
       errors.push({
         type: 'schema',
         message: `Value is null but schema does not allow nullable at ${path}`,
@@ -417,56 +471,25 @@ function validateUnified(
     return; // handled by required validation
   }
 
-  // Handle oneOf - exactly one schema must match
-  if (schema.oneOf && Array.isArray(schema.oneOf)) {
-    let matchCount = 0;
+  // Handle oneOf (exactly one schema must match) and anyOf (at least one)
+  for (const keyword of ['oneOf', 'anyOf'] as const) {
+    if (!Array.isArray(schema[keyword])) continue;
+    const matches = schema[keyword].map((subSchema: any) => matchSchema(subSchema, data, path, spec));
+    const matchCount = matches.filter((match: SchemaMatch) => match === true).length;
+    if (keyword === 'oneOf' ? matchCount === 1 : matchCount > 0) continue;
 
-    for (const subSchema of schema.oneOf) {
-      const tempErrors: ValidationError[] = [];
-      const tempWarnings: ValidationWarning[] = [];
-      validateUnified(subSchema, data, path, spec, tempErrors, tempWarnings);
-
-      if (tempErrors.length === 0) {
-        matchCount++;
-      }
+    const nearMatch = matches.find((match: SchemaMatch) => Array.isArray(match));
+    if (matchCount === 0 && nearMatch) {
+      warnings.push(...nearMatch);
+      continue;
     }
-
-    if (matchCount !== 1) {
-      errors.push({
-        type: 'schema',
-        message: `oneOf validation failed at ${path}: matched ${matchCount} schemas (expected exactly 1)`,
-        path,
-        expected: 'exactly one schema match',
-        actual: `${matchCount} matches`,
-      });
-    }
-    return;
-  }
-
-  // Handle anyOf - at least one schema must match
-  if (schema.anyOf && Array.isArray(schema.anyOf)) {
-    let matchCount = 0;
-
-    for (const subSchema of schema.anyOf) {
-      const tempErrors: ValidationError[] = [];
-      const tempWarnings: ValidationWarning[] = [];
-      validateUnified(subSchema, data, path, spec, tempErrors, tempWarnings);
-
-      if (tempErrors.length === 0) {
-        matchCount++;
-      }
-    }
-
-    if (matchCount === 0) {
-      errors.push({
-        type: 'schema',
-        message: `anyOf validation failed at ${path}: no schemas matched`,
-        path,
-        expected: 'at least one schema match',
-        actual: 'no matches',
-      });
-    }
-    return;
+    errors.push({
+      type: 'schema',
+      message: `${keyword} validation failed at ${path}: ${keyword === 'oneOf' ? `matched ${matchCount} schemas (expected exactly 1)` : 'no schemas matched'}`,
+      path,
+      expected: keyword === 'oneOf' ? 'exactly one schema match' : 'at least one schema match',
+      actual: matchCount === 0 ? 'no matches' : `${matchCount} matches`,
+    });
   }
 
   // Handle allOf - all schemas must match
@@ -474,16 +497,11 @@ function validateUnified(
     for (const subSchema of schema.allOf) {
       validateUnified(subSchema, data, path, spec, errors, warnings);
     }
-    return;
   }
 
   // Handle not - must not match schema
   if (schema.not) {
-    const tempErrors: ValidationError[] = [];
-    const tempWarnings: ValidationWarning[] = [];
-    validateUnified(schema.not, data, path, spec, tempErrors, tempWarnings);
-
-    if (tempErrors.length === 0) {
+    if (matchSchema(schema.not, data, path, spec) === true) {
       errors.push({
         type: 'schema',
         message: `not validation failed at ${path}: data matched forbidden schema`,
@@ -492,6 +510,10 @@ function validateUnified(
         actual: 'matched',
       });
     }
+  }
+
+  // The checks below are about a value; null has none left.
+  if (data === null) {
     return;
   }
 
@@ -499,15 +521,15 @@ function validateUnified(
   let actualType = Array.isArray(data) ? 'array' : typeof data;
 
   // Type validation
-  if (schema.type) {
-    const expectedType = schema.type;
+  if (types.length > 0) {
+    const matches = types.some((type) => type === actualType || (type === 'integer' && actualType === 'number'));
 
-    if (expectedType !== actualType) {
+    if (!matches) {
       errors.push({
         type: 'schema',
         message: `Type mismatch at ${path}`,
         path,
-        expected: expectedType,
+        expected: schema.type,
         actual: actualType,
       });
       return; // Stop further validation if type is wrong
@@ -515,7 +537,7 @@ function validateUnified(
   }
 
   // Enum validation - applies to ALL types
-  if (schema.enum && !schema.enum.includes(data)) {
+  if (schema.enum && !schema.enum.some((value: unknown) => sameValue(value, data))) {
     errors.push({
       type: 'schema',
       message: `Value not in enum at ${path}`,
@@ -526,7 +548,7 @@ function validateUnified(
   }
 
   // Const validation - applies to ALL types
-  if (schema.const !== undefined && data !== schema.const) {
+  if (schema.const !== undefined && !sameValue(data, schema.const)) {
     errors.push({
       type: 'schema',
       message: `Value does not match const at ${path}`,
@@ -539,33 +561,34 @@ function validateUnified(
   // STRING VALIDATIONS
   if (actualType === 'string') {
     const strValue = data as string;
+    const length = [...strValue].length; // characters: an emoji counts as one
 
     // minLength
-    if (schema.minLength !== undefined && strValue.length < schema.minLength) {
+    if (schema.minLength !== undefined && length < schema.minLength) {
       errors.push({
         type: 'schema',
         message: `String is shorter than minimum length at ${path}`,
         path,
         expected: `>= ${schema.minLength} characters`,
-        actual: `${strValue.length} characters`,
+        actual: `${length} characters`,
       });
     }
 
     // maxLength
-    if (schema.maxLength !== undefined && strValue.length > schema.maxLength) {
+    if (schema.maxLength !== undefined && length > schema.maxLength) {
       errors.push({
         type: 'schema',
         message: `String is longer than maximum length at ${path}`,
         path,
         expected: `<= ${schema.maxLength} characters`,
-        actual: `${strValue.length} characters`,
+        actual: `${length} characters`,
       });
     }
 
     // Pattern (regex)
     if (schema.pattern) {
       try {
-        const regex = new RegExp(schema.pattern);
+        const regex = toRegExp(schema.pattern);
         if (!regex.test(strValue)) {
           errors.push({
             type: 'schema',
@@ -591,7 +614,7 @@ function validateUnified(
     const numValue = data as number;
 
     // Integer check
-    if (schema.type === 'integer' && !Number.isInteger(numValue)) {
+    if (types.includes('integer') && !types.includes('number') && !Number.isInteger(numValue)) {
       errors.push({
         type: 'schema',
         message: `Value is not an integer at ${path}`,
@@ -657,8 +680,9 @@ function validateUnified(
 
     // multipleOf
     if (schema.multipleOf !== undefined) {
-      const remainder = numValue % schema.multipleOf;
-      if (Math.abs(remainder) > 1e-10) { // Account for floating point precision
+      // 19.99 / 0.01 is 1998.9999999999998, so allow for rounding.
+      const quotient = numValue / schema.multipleOf;
+      if (Math.abs(quotient - Math.round(quotient)) > 1e-9 * Math.max(1, Math.abs(quotient))) {
         errors.push({
           type: 'schema',
           message: `Number is not a multiple of ${schema.multipleOf} at ${path}`,
@@ -721,12 +745,10 @@ function validateUnified(
     }
 
     // Validate array items
-    if (schema.items) {
-      arrValue.forEach((item, index) => {
-        const itemPath = `${path}[${index}]`;
-        validateUnified(schema.items, item, itemPath, spec, errors, warnings);
-      });
-    }
+    const prefixItems: any[] = Array.isArray(schema.prefixItems) ? schema.prefixItems : [];
+    arrValue.forEach((item, index) => {
+      validateUnified(prefixItems[index] ?? schema.items, item, `${path}[${index}]`, spec, errors, warnings);
+    });
 
     // Contains validation - at least one item must match
     if (schema.contains) {
@@ -762,7 +784,11 @@ function validateUnified(
     // Required properties
     if (schema.required && Array.isArray(schema.required)) {
       for (const requiredProp of schema.required) {
-        if (!(requiredProp in objValue)) {
+        // A readOnly field is only sent by the server, a writeOnly one only by the client.
+        const propSchema = resolveSchema(schema.properties?.[requiredProp], spec);
+        if (path.startsWith('request.') ? propSchema?.readOnly : propSchema?.writeOnly) continue;
+
+        if (!Object.hasOwn(objValue, requiredProp)) {
           errors.push({
             type: 'schema',
             message: `Missing required property: ${requiredProp}`,
@@ -777,7 +803,7 @@ function validateUnified(
     // Validate properties
     if (schema.properties) {
       for (const [propName, propSchema] of Object.entries(schema.properties)) {
-        if (propName in objValue) {
+        if (Object.hasOwn(objValue, propName)) {
           const propPath = path ? `${path}.${propName}` : propName;
           validateUnified(propSchema, objValue[propName], propPath, spec, errors, warnings);
         }
@@ -785,14 +811,15 @@ function validateUnified(
     }
 
     // additionalProperties
-    if (schema.additionalProperties === false && schema.properties) {
+    if (schema.additionalProperties === false || typeof schema.additionalProperties === 'object') {
+      const patterns = Object.keys(schema.patternProperties ?? {});
       for (const key of Object.keys(objValue)) {
-        if (!schema.properties[key]) {
-          warnings.push({
-            type: 'extra-field',
-            message: `Additional property not in spec: ${key}`,
-            path: path ? `${path}.${key}` : key,
-          });
+        if (Object.hasOwn(schema.properties ?? {}, key) || patterns.some((pattern) => matchesPattern(pattern, key))) continue;
+        const propPath = path ? `${path}.${key}` : key;
+        if (schema.additionalProperties === false) {
+          warnings.push({ type: 'extra-field', message: `Additional property not in spec: ${key}`, path: propPath });
+        } else {
+          validateUnified(schema.additionalProperties, objValue[key], propPath, spec, errors, warnings);
         }
       }
     }
@@ -825,7 +852,7 @@ function validateUnified(
     if (schema.patternProperties) {
       for (const [pattern, propSchema] of Object.entries(schema.patternProperties)) {
         try {
-          const regex = new RegExp(pattern);
+          const regex = toRegExp(pattern);
           for (const [key, value] of Object.entries(objValue)) {
             if (regex.test(key)) {
               const propPath = path ? `${path}.${key}` : key;
@@ -882,14 +909,15 @@ function validateRequestBody(
   errors: ValidationError[],
   warnings: ValidationWarning[]
 ): void {
-  const requestBody = operation.spec.requestBody;
+  const requestBody = resolveSchema(operation.spec.requestBody, spec);
 
   if (!requestBody) {
     return;
   }
 
+  // {} is what the app passes when there is no body, but it is also a JSON body.
   const bodyIsEmpty = !request.body ||
-    (typeof request.body === 'object' && !Array.isArray(request.body) && Object.keys(request.body).length === 0);
+    (!/json/i.test(request.contentType ?? '') && typeof request.body === 'object' && !Array.isArray(request.body) && Object.keys(request.body).length === 0);
 
   if (requestBody.required && bodyIsEmpty) {
     errors.push({
@@ -924,14 +952,25 @@ function validateRequestBody(
 
   const schema = resolveSchema(mediaTypeSpec.schema, spec);
 
-  // Binary/octet-stream bodies can't be schema-validated (they're file buffers, not JSON)
-  if (schema.format === 'binary' || contentType === 'application/octet-stream') {
-    console.log('[OpenAPI Validation] Skipping schema validation for binary body');
+  // Only a JSON body has the types a schema describes: a form sends everything as text, a file as bytes
+  if (schema.format === 'binary' || !/json/i.test(contentType)) {
     return;
   }
 
-  console.log('[OpenAPI Validation] Validating request body against schema');
   validateUnified(schema, request.body, 'request.body', spec, errors, warnings);
+}
+
+/** OpenAPI describes these outside `parameters` and says to ignore them there. */
+const IGNORED_HEADERS = ['accept', 'content-type', 'authorization'];
+
+/** A parameter or header as the type its schema asks for. It stays text when it isn't one. */
+function fromText(text: string, schema: any): any {
+  const types = schemaTypes(schema ?? {});
+  if (types.includes('string')) return text;
+  if ((types.includes('number') || types.includes('integer')) && text.trim() !== '' && !Number.isNaN(Number(text))) return Number(text);
+  if (types.includes('boolean') && ['true', '1'].includes(text)) return true;
+  if (types.includes('boolean') && ['false', '0'].includes(text)) return false;
+  return text;
 }
 
 /**
@@ -941,36 +980,34 @@ function validateRequestParameters(
   operation: any,
   request: any,
   spec: any,
-  basePath: string,
   errors: ValidationError[],
   warnings: ValidationWarning[]
 ): void {
-  const parameters = operation.spec.parameters || [];
+  const parameters = operation.parameters;
 
   if (parameters.length === 0) {
     return;
   }
 
-  console.log('[OpenAPI Validation] Validating request parameters:', parameters.length, 'defined');
 
   // Extract actual values
   const headerMap = new Map(
     (request.headers || []).map((h: any) => [h.key.toLowerCase(), h.value])
   );
 
-  const queryMap = new Map<string, string>();
-  try {
-    (request.query || []).forEach((q: any) => {
-      queryMap.set(q.key, q.value);
-    });
-  } catch (e) { }
-
-  const pathValues = extractPathParameters(request, operation.path, basePath);
+  // A list is usually sent as ids=1&ids=2, so a name can have several values.
+  const queryMap = new Map<string, string[]>();
+  for (const { key, value } of Array.isArray(request.query) ? request.query : []) {
+    queryMap.set(key, [...(queryMap.get(key) ?? []), value]);
+  }
 
   // Validate each parameter
   for (const param of parameters) {
     const paramLocation = param.in; // 'header', 'query', 'path', 'cookie'
     const paramName = param.name;
+    if (paramLocation === 'header' && IGNORED_HEADERS.includes(paramName.toLowerCase())) continue;
+    // An object is spread over parameters of its own (p[a]=1, or a=1), which are not put back together here.
+    if (paramLocation === 'query' && schemaTypes(resolveSchema(param.schema, spec) ?? {}).includes('object')) continue;
     const isRequired = param.required === true || paramLocation === 'path'; // path params always required
 
     let actualValue: any;
@@ -981,10 +1018,11 @@ function validateRequestParameters(
       actualValue = headerMap.get(paramName.toLowerCase());
       basePath = `request.headers.${paramName}`;
     } else if (paramLocation === 'query') {
-      actualValue = queryMap.get(paramName);
+      const values = queryMap.get(paramName);
+      actualValue = values && values.length > 1 ? values : values?.[0];
       basePath = `request.query.${paramName}`;
     } else if (paramLocation === 'path') {
-      actualValue = pathValues.get(paramName);
+      actualValue = operation.pathValues.get(paramName);
       basePath = `request.path.${paramName}`;
     } else {
       continue; // Skip unsupported locations like 'cookie'
@@ -1012,25 +1050,20 @@ function validateRequestParameters(
 
     if (param.schema) {
       const schema = resolveSchema(param.schema, spec);
+      const types = schemaTypes(schema);
 
-      // Coerce string values to expected types
-      if (schema.type === 'number' || schema.type === 'integer') {
-        coercedValue = Number(actualValue);
-        if (isNaN(coercedValue)) {
-          errors.push({
-            type: 'schema',
-            message: `Invalid type for ${paramLocation} parameter: ${paramName}`,
-            path: basePath,
-            expected: schema.type,
-            actual: 'string (non-numeric)',
-          });
-          continue;
-        }
-      } else if (schema.type === 'boolean') {
-        coercedValue = actualValue === 'true' || actualValue === '1' || actualValue === true;
-      } else if (schema.type === 'array') {
-        // Handle array parameters (comma-separated or multiple values)
-        coercedValue = typeof actualValue === 'string' ? actualValue.split(',') : actualValue;
+      coercedValue = types.includes('array')
+        ? (Array.isArray(actualValue) ? actualValue : String(actualValue).split(',')).map((item: string) => fromText(item, resolveSchema(schema.items, spec)))
+        : fromText(Array.isArray(actualValue) ? actualValue[actualValue.length - 1] : actualValue, schema);
+      if (typeof coercedValue === 'string' && !types.includes('string') && (types.includes('number') || types.includes('integer'))) {
+        errors.push({
+          type: 'schema',
+          message: `Invalid type for ${paramLocation} parameter: ${paramName}`,
+          path: basePath,
+          expected: schema.type,
+          actual: 'string (non-numeric)',
+        });
+        continue;
       }
 
       // Now validate using unified function
@@ -1054,7 +1087,7 @@ function validateRequestParameters(
   const definedQueries = new Set(
     parameters.filter((p: any) => p.in === 'query').map((p: any) => p.name)
   );
-  const skipHeaders = ['host', 'user-agent', 'accept', 'accept-encoding', 'connection', 'content-length', 'content-type'];
+  const skipHeaders = [...IGNORED_HEADERS, 'host', 'user-agent', 'accept-encoding', 'connection', 'content-length'];
   for (const [headerName] of headerMap) {
     if (!skipHeaders.includes(headerName as string) && !definedHeaders.has(headerName)) {
       warnings.push({
@@ -1066,7 +1099,7 @@ function validateRequestParameters(
   }
 
   for (const [queryName] of queryMap) {
-    if (!definedQueries.has(queryName)) {
+    if (!definedQueries.has(queryName) && !definedQueries.has(queryName.split('[')[0])) {
       warnings.push({
         type: 'extra-field',
         message: `Query parameter not defined in spec: ${queryName}`,
@@ -1074,55 +1107,6 @@ function validateRequestParameters(
       });
     }
   }
-}
-
-/**
- * Extract path parameter values from actual request path
- * FIXED: Now properly handles base path normalization
- */
-function extractPathParameters(request: any, specPath: string, basePath: string): Map<string, string> {
-  let actualPath = request.path;
-
-  // Try to extract pathname from full URL
-  try {
-    const url = new URL(request.url);
-    actualPath = url.pathname;
-  } catch (e) {
-    // If URL parsing fails, clean up query string
-    if (actualPath.includes('?')) {
-      actualPath = actualPath.split('?')[0];
-    }
-  }
-
-  // CRITICAL FIX: Normalize the actual path by removing base path
-  const normalizedActualPath = normalizePath(actualPath, basePath);
-
-  console.log('[OpenAPI Validation] Extracting path parameters:', {
-    actualPath,
-    basePath,
-    normalizedActualPath,
-    specPath
-  });
-
-  const specParts = specPath.split('/').filter((p: string) => p);
-  const actualParts = normalizedActualPath.split('/').filter((p: string) => p);
-
-  const pathValues = new Map<string, string>();
-
-  for (let i = 0; i < specParts.length; i++) {
-    const specPart = specParts[i];
-    if (specPart.startsWith('{') && specPart.endsWith('}')) {
-      const paramName = specPart.slice(1, -1);
-      const actualValue = actualParts[i];
-      if (actualValue) {
-        pathValues.set(paramName, decodeURIComponent(actualValue));
-      }
-    }
-  }
-
-  console.log('[OpenAPI Validation] Extracted path parameters:', Object.fromEntries(pathValues));
-
-  return pathValues;
 }
 
 /**
@@ -1171,16 +1155,10 @@ function validateStatusCode(
 function validateContentType(
   operation: any,
   response: any,
-  errors: ValidationError[],
+  spec: any,
   warnings: ValidationWarning[]
 ): void {
-  const responses = operation.spec.responses || {};
-  const statusStr = String(response.status);
-
-  const responseSpec =
-    responses[statusStr] ||
-    responses[statusStr[0] + 'XX'] ||
-    responses.default;
+  const responseSpec = findResponse(operation, response.status, spec);
 
   if (!responseSpec || !responseSpec.content) {
     return;
@@ -1196,7 +1174,8 @@ function validateContentType(
   const matches = definedContentTypes.some((ct: string) => {
     const cleanDefined = ct.split(';')[0].trim().toLowerCase();
     // Exact match, or wildcard (* / */*)
-    return cleanDefined === '*/*' || cleanDefined === cleanActual;
+    return cleanDefined === '*/*' || cleanDefined === cleanActual ||
+      (cleanDefined.endsWith('/*') && cleanActual.startsWith(cleanDefined.slice(0, -1)));
   });
 
   if (!matches) {
@@ -1218,13 +1197,12 @@ function validateResponseSchema(
   errors: ValidationError[],
   warnings: ValidationWarning[]
 ): void {
-  const responses = operation.spec.responses || {};
-  const statusStr = String(response.status);
+  const responseSpec = findResponse(operation, response.status, spec);
 
-  const responseSpec =
-    responses[statusStr] ||
-    responses[statusStr[0] + 'XX'] ||
-    responses.default;
+  if (responseSpec?.$ref) {
+    warnings.push({ type: 'missing-field', message: `Could not resolve $ref: ${responseSpec.$ref}, so the response was not checked`, path: 'response' });
+    return;
+  }
 
   if (!responseSpec || !responseSpec.content) {
     return;
@@ -1241,20 +1219,18 @@ function validateResponseSchema(
     return;
   }
 
-  // No body to validate (e.g. 204 No Content)
   if (response.body === null || response.body === undefined) {
+    warnings.push({ type: 'missing-field', message: 'The response has no body, but the spec describes one', path: 'response.body' });
     return;
   }
 
   const schema = resolveSchema(mediaTypeSpec.schema, spec);
 
   // Binary responses can't be schema-validated
-  if (schema.format === 'binary' || contentType === 'application/octet-stream') {
-    console.log('[OpenAPI Validation] Skipping schema validation for binary response body');
+  if (schema.format === 'binary' || contentType === 'application/octet-stream' || ArrayBuffer.isView(response.body)) {
     return;
   }
 
-  console.log('[OpenAPI Validation] Validating response body against schema');
   validateUnified(schema, response.body, 'response.body', spec, errors, warnings);
 }
 
@@ -1268,19 +1244,12 @@ function validateResponseHeaders(
   errors: ValidationError[],
   warnings: ValidationWarning[]
 ): void {
-  const responses = operation.spec.responses || {};
-  const statusStr = String(response.status);
-
-  const responseSpec =
-    responses[statusStr] ||
-    responses[statusStr[0] + 'XX'] ||
-    responses.default;
+  const responseSpec = findResponse(operation, response.status, spec);
 
   if (!responseSpec || !responseSpec.headers) {
     return;
   }
 
-  console.log('[OpenAPI Validation] Validating response headers');
 
   const headerMap = new Map(
     (response.headers || []).map((h: any) => [h.key.toLowerCase(), h.value])
@@ -1318,23 +1287,17 @@ function validateResponseHeaders(
     if (actualValue !== undefined && (headerSpec as any).schema) {
       const schema = resolveSchema((headerSpec as any).schema, spec);
 
-      // Coerce header values (they're always strings)
-      let coercedValue: any = actualValue;
-
-      if (schema.type === 'number' || schema.type === 'integer') {
-        coercedValue = Number(actualValue);
-        if (isNaN(coercedValue)) {
-          errors.push({
-            type: 'header',
-            message: `Invalid type for response header: ${headerName}`,
-            path: basePath,
-            expected: schema.type,
-            actual: 'string (non-numeric)',
-          });
-          continue;
-        }
-      } else if (schema.type === 'boolean') {
-        coercedValue = actualValue === 'true' || actualValue === '1' || actualValue === true;
+      // Header values are always text
+      const coercedValue = fromText(actualValue as string, schema);
+      if (typeof coercedValue === 'string' && !schemaTypes(schema).includes('string') && /number|integer/.test(String(schema.type))) {
+        errors.push({
+          type: 'header',
+          message: `Invalid type for response header: ${headerName}`,
+          path: basePath,
+          expected: schema.type,
+          actual: 'string (non-numeric)',
+        });
+        continue;
       }
 
       validateUnified(schema, coercedValue, basePath, spec, errors, warnings);
