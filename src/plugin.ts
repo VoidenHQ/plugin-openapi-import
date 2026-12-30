@@ -5,7 +5,7 @@ type PluginContext = CorePluginContext;
 import { OpenAPIImportButton } from "./components/OpenAPIImportButton";
 import { createOpenApiOverlay } from "./OverlayHost";
 import { NodeViewWrapper } from "@tiptap/react";
-import { extractOpenAPIValidationFromDoc, OpenAPIValidationContext } from "./lib/pipelineHook";
+import { extractOpenAPIValidationFromDoc, parseBody, OpenAPIValidationContext } from "./lib/pipelineHook";
 import { enhanceResponseWithOpenAPIValidation } from "./lib/responseEnhancer";
 
 type EditorTab = { title?: string; content?: string; tabId?: string };
@@ -223,7 +223,7 @@ const openapiImportPlugin = (context: ExtendedPluginContextExplicit) => {
                   status: responseState.status,
                   statusText: responseState.statusText,
                   headers: responseState.headers || [],
-                  body: responseState.body,
+                  body: parseBody(responseState.body, responseState.contentType),
                   contentType: responseState.contentType,
                 },
                 request: {
