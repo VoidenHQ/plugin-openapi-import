@@ -53,10 +53,12 @@ attrs:
   filePath: "specs/petstore.yaml"
   filename: "petstore.yaml"
   isExternal: false
+  operation: "GET /pets/{petId}"
+  operationId: "getPet"
 ---
 ```
 
-`filePath` is either a path resolved relative to the active project root (`isExternal: false` — use this when the spec is a file sitting in the project) or a fetchable URL (`isExternal: true`, `filePath` is the full `https://...` URL) if the spec was pulled from a remote location rather than a local file. `filename` is just the display name (its basename). Get `filePath` right — it's re-read from disk/network on every response, not cached from generation time.
+`filePath` is either a path resolved relative to the active project root (`isExternal: false` — use this when the spec is a file sitting in the project) or a fetchable URL (`isExternal: true`, `filePath` is the full `https://...` URL) if the spec was pulled from a remote location rather than a local file. `filename` is just the display name (its basename). `operation` (uppercase method, a space, then the path exactly as the spec writes it) and `operationId` (leave out if the spec has none) say which operation the request came from; **Sync changes** in the import panel uses them to bring later spec changes into the request. In a file with several requests, put one link in each section that comes from the spec. Never edit `.openapi-sync.json` in an import folder: it is sync's own record. Get `filePath` right — it's re-read from disk/network on every response, not cached from generation time.
 
 ### Placing a section's documentation
 

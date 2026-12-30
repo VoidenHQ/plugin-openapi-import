@@ -193,6 +193,9 @@ export const openApiToNodes = (doc: OpenAPIDocument): TagNode[] => {
     // Skip null/undefined path items (typeof null === 'object')
     if (!item || item === null || typeof item !== 'object' || Array.isArray(item)) return;
     
+    // Parameters declared on the path apply to each of its operations.
+    const sharedParameters: any[] = Array.isArray(item.parameters) ? item.parameters.map((p: any) => deref(p)) : [];
+
     Object.entries<any>(item).forEach(([method, op]) => {
       // Skip null/undefined operations (typeof null === 'object')
       if (!op || op === null || typeof op !== 'object' || Array.isArray(op)) return;
@@ -201,7 +204,12 @@ export const openApiToNodes = (doc: OpenAPIDocument): TagNode[] => {
       if (!["get", "post", "put", "patch", "delete", "options", "head", "trace"].includes(http)) return;
 
       // Deref the pieces we care about
-      const opParameters = Array.isArray(op?.parameters) ? op.parameters.map((p: any) => deref(p)) : [];
+      const ownParameters: any[] = Array.isArray(op?.parameters) ? op.parameters.map((p: any) => deref(p)) : [];
+      // An operation overrides a shared parameter by declaring one with the same name and location.
+      const opParameters = [
+        ...sharedParameters.filter((s) => !ownParameters.some((p) => p?.name === s?.name && p?.in === s?.in)),
+        ...ownParameters,
+      ];
       const opRequestBody = op?.requestBody ? deref(op.requestBody) : undefined;
       const opResponses = op?.responses ? deref(op.responses) : undefined;
 
@@ -233,7 +241,7 @@ export const openApiToNodes = (doc: OpenAPIDocument): TagNode[] => {
   return Array.from(tagIndex.values()).sort((a, b) => a.label.localeCompare(b.label));
 };
 
-const firstServer = (doc: OpenAPIDocument) => {
+export const firstServer = (doc: OpenAPIDocument) => {
   const url = normalizeTemplateVars(doc.servers?.[0]?.url) || "";
   return url.endsWith("/") ? url.slice(0, -1) : url;
 };
@@ -243,7 +251,7 @@ const firstServer = (doc: OpenAPIDocument) => {
 const makeUid = () =>
   typeof crypto !== "undefined" && typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Math.random().toString(36).slice(2);
 
-export function sampleFromSchema(schema: any, depth = 0): any {
+export function sampleFromSchema(schema: any, depth = 0, now = new Date().toISOString()): any {
   if (!schema || depth > 8) return null;
 
   if (schema.const !== undefined) return schema.const;
@@ -258,7 +266,7 @@ export function sampleFromSchema(schema: any, depth = 0): any {
       const props = schema.properties || {};
       const out: any = {};
       for (const [key, propSchema] of Object.entries<any>(props)) {
-        out[key] = sampleFromSchema(propSchema, depth + 1);
+        out[key] = sampleFromSchema(propSchema, depth + 1, now);
       }
       // fallback if nothing resolved
       if (Object.keys(out).length === 0) return {};
@@ -266,7 +274,7 @@ export function sampleFromSchema(schema: any, depth = 0): any {
     }
     case "array": {
       const item = schema.items || {};
-      return [sampleFromSchema(item, depth + 1)];
+      return [sampleFromSchema(item, depth + 1, now)];
     }
     case "integer":
     case "number":
@@ -274,17 +282,17 @@ export function sampleFromSchema(schema: any, depth = 0): any {
     case "boolean":
       return false;
     case "string":
-      if (schema.format === "date-time") return new Date().toISOString();
-      if (schema.format === "date") return new Date().toISOString().slice(0, 10);
+      if (schema.format === "date-time") return now;
+      if (schema.format === "date") return now.slice(0, 10);
       if (schema.format === "uuid") return "00000000-0000-0000-0000-000000000000";
       if (schema.format === "email") return "user@example.com";
       return "string";
     default:
-      if (schema.anyOf?.length) return sampleFromSchema(schema.anyOf[0], depth + 1);
-      if (schema.oneOf?.length) return sampleFromSchema(schema.oneOf[0], depth + 1);
+      if (schema.anyOf?.length) return sampleFromSchema(schema.anyOf[0], depth + 1, now);
+      if (schema.oneOf?.length) return sampleFromSchema(schema.oneOf[0], depth + 1, now);
       if (schema.allOf?.length) {
         return schema.allOf.reduce((acc: any, s: any) => {
-          const v = sampleFromSchema(s, depth + 1);
+          const v = sampleFromSchema(s, depth + 1, now);
           return typeof acc === "object" && acc && typeof v === "object" && v ? { ...acc, ...v } : acc ?? v;
         }, {});
       }
@@ -389,7 +397,7 @@ function sampleFromParamSchemaToString(schema: any): string {
 }
 
 /** Pull an example (object/array/primitive) from request body (already de-ref’d) */
-function getRequestExample(ep: EndpointNode) {
+function getRequestExample(ep: EndpointNode, now?: string) {
   const best = pickBestContent(ep.requestBody?.content);
   if (!best) return undefined;
 
@@ -409,14 +417,14 @@ function getRequestExample(ep: EndpointNode) {
       exampleValue = ex;
     }
   } else if (schema) {
-    exampleValue = sampleFromSchema(schema);
+    exampleValue = sampleFromSchema(schema, 0, now);
   }
 
   return { type, example: exampleValue, schema };
 }
 
 /** Pull an example from a response content (already de-ref’d) */
-function getResponseExample(resp: any) {
+function getResponseExample(resp: any, now?: string) {
   const best = pickBestContent(resp?.content);
   if (!best) return undefined;
 
@@ -436,7 +444,7 @@ function getResponseExample(resp: any) {
       exampleValue = ex;
     }
   } else if (schema) {
-    exampleValue = sampleFromSchema(schema);
+    exampleValue = sampleFromSchema(schema, 0, now);
   }
 
   return { type, example: exampleValue, schema };
@@ -538,47 +546,44 @@ function flattenSchemaToRows(baseName: string, schema: any, maxDepth = 3, depth 
   return rows;
 }
 
-const endpointToVoidenFileContent = async (ep: EndpointNode, doc: OpenAPIDocument,activeSource:string): Promise<string> => {
-  const helpers = getVoidenApiHelpers();
-  const blocks: any[] = [];
-  //OpenApi Link
-  const fileName = activeSource.split("/").pop();
-  const isUrl = /^https?:\/\//i.test(activeSource);
-  blocks.push({
-    type: "openapispecLink",
-    attrs: {
-      uid: makeUid(),
-      filePath: activeSource,
-      filename: fileName,
-      isExternal: isUrl
-    }
-  })
+export type SpecRow = [name: string, value: string, description: string];
 
-  // REQUEST
-  blocks.push({
-    type: "request",
-    attrs: { uid: makeUid() },
-    content: [
-      {
-        type: "method",
-        attrs: { uid: makeUid(), method: ep.method.toUpperCase(), importedFrom: "", visible: true },
-        content: ep.method.toUpperCase(), // string
-      },
-      { type: "url", attrs: { uid: makeUid() }, content: `${firstServer(doc)}${ep.path}` }, // string
-    ],
-  });
+export type BodySnapshot =
+  | { kind: "json" | "xml" | "yaml"; contentType: string; text: string }
+  | { kind: "multipart" | "urlencoded"; rows: SpecRow[] }
+  | { kind: "file" };
 
+/**
+ * Everything the importer takes from the spec for one operation. Import turns
+ * it into blocks; sync stores it and later compares it with a newer one, so
+ * both always agree on what "comes from the spec".
+ */
+export type OperationSnapshot = {
+  method: string;
+  server: string;
+  path: string;
+  operationId?: string;
+  headers: SpecRow[];
+  query: SpecRow[];
+  pathParams: SpecRow[];
+  body: BodySnapshot | null;
+  responses: Array<{ code: string; label: string; text: string }>;
+};
+
+/** For spec text written into a file as Markdown: it must load as the literal text, not as styling. */
+export const escapeMarkdown = (text: string) => text.replace(/[\\`*_~[\]<]/g, "\\$&");
+
+export const operationKey = (op: { method: string; path: string }) => `${op.method.toUpperCase()} ${op.path}`;
+
+/** `now` is the time used for generated date samples; sync passes the time of the last import. */
+export const buildOperationSnapshot = (ep: EndpointNode, doc: OpenAPIDocument, now?: string): OperationSnapshot => {
   // HEADERS
   const headers = (ep.parameters || [])
     .filter((p) => p.in === "header")
-    .map((p) => [p.name, tableValueFromSchema(p.schema), p.description || "—"] as [string, string, string]);
-
-  if (headers.length) {
-    blocks.push(helpers.createHeadersTableNode(headers));
-  }
+    .map((p) => [p.name, tableValueFromSchema(p.schema), p.description || "—"] as SpecRow);
 
   // QUERY
-  const queries: Array<[string, string, string]> = [];
+  const query: SpecRow[] = [];
   (ep.parameters || [])
     .filter((p) => p.in === "query")
     .forEach((p) => {
@@ -591,94 +596,130 @@ const endpointToVoidenFileContent = async (ep: EndpointNode, doc: OpenAPIDocumen
 
       if (type === "object" && explode && style === "form") {
         // Expand object props into multiple rows (rqo.query, rqo.page, …)
-        queries.push(...flattenSchemaToRows(p.name, schema));
+        query.push(...flattenSchemaToRows(p.name, schema));
       } else {
         // Single row (primitive, array, or non-exploded object)
-        queries.push([p.name, tableValueFromSchema(schema), p.description || "—"]);
+        query.push([p.name, tableValueFromSchema(schema), p.description || "—"]);
       }
     });
 
-  if (queries.length) {
-    blocks.push(helpers.createQueryTableNode(queries));
-  }
-
   // PATH PARAMETERS — OpenAPI's `{param}` segments already match Voiden's
-  // own path-param syntax verbatim (no conversion needed), but the actual
-  // path-table row for each one was never being generated at all: every
-  // `in: "path"` parameter was silently dropped, regardless of how many a
-  // given operation had.
+  // own path-param syntax verbatim (no conversion needed).
   // The value is the spec's default or example. With neither, it is
   // `{{name}}` rather than the "—" placeholder: "—" was sent as the value
   // (`/users/%E2%80%94`), while an unresolved `{{name}}` is caught before
   // sending and prompts the user to set it.
   const pathParams = (ep.parameters || [])
     .filter((p) => p.in === "path")
-    .map((p) => {
-      const value = paramExampleValue(p) ?? `{{${p.name}}}`;
-      return [p.name, value, p.description || "—"] as [string, string, string];
-    });
-
-  if (pathParams.length) {
-    blocks.push(helpers.createPathParamsTableNode(pathParams));
-  }
+    .map((p) => [p.name, paramExampleValue(p) ?? `{{${p.name}}}`, p.description || "—"] as SpecRow);
 
   // REQUEST BODY
-  const reqRes = getRequestExample(ep);
+  let body: BodySnapshot | null = null;
+  const reqRes = getRequestExample(ep, now);
   if (reqRes?.example !== undefined && reqRes?.example !== null) {
     const { type, example, schema } = reqRes;
 
     if (type === "multipart/form-data" || type === "application/x-www-form-urlencoded") {
-      const rows = schema ? flattenSchemaToRows("root", schema) : [];
-      blocks.push(
-        type === "multipart/form-data"
-          ? helpers.createMultipartTableNode(rows as any)
-          : helpers.createUrlTableNode(rows as any)
-      );
+      body = {
+        kind: type === "multipart/form-data" ? "multipart" : "urlencoded",
+        rows: schema ? flattenSchemaToRows("root", schema) : [],
+      };
     } else if (type === "application/xml" || type === "text/xml") {
-      blocks.push({
-        type: "xml_body",
-        attrs: { uid: makeUid(), importedFrom: "", contentType: type, body: String(example) },
-      });
+      body = { kind: "xml", contentType: type, text: String(example) };
     } else if (type === "application/x-yaml" || type === "text/yaml" || type === "application/yaml") {
-      blocks.push({
-        type: "yml_body",
-        attrs: { uid: makeUid(), importedFrom: "", contentType: type, body: String(example) },
-      });
+      body = { kind: "yaml", contentType: type, text: String(example) };
     } else if (type === "application/octet-stream") {
-      blocks.push({
-        type: "restFile",
-        attrs: { uid: makeUid(), fieldName: "file" },
-      });
+      body = { kind: "file" };
     } else {
       // Default to JSON for application/json, */*, or unknown
-      blocks.push({
-        type: "json_body",
-        attrs: { uid: makeUid(), importedFrom: "", contentType: "json", body: asJsonBlockString(example) },
-      });
+      body = { kind: "json", contentType: "json", text: asJsonBlockString(example) };
     }
   }
 
   // RESPONSES
-  if (ep.responses && Object.keys(ep.responses).length) {
-    for (const [code, resp] of Object.entries<any>(ep.responses)) {
-      const respRes = getResponseExample(resp);
-
-      if (respRes?.example !== undefined && respRes?.example !== null) {
-        blocks.push({
-          type: "paragraph",
-          attrs: { uid: makeUid() },
-          content: `Response ${code}${resp?.description ? ` – ${resp.description}` : ""} – Example`,
-        });
-        blocks.push({
-          type: "inline-json",
-          text: asJsonBlockString(respRes.example),
-        });
-      }
+  const responses: OperationSnapshot["responses"] = [];
+  for (const [code, resp] of Object.entries<any>(ep.responses || {})) {
+    const respRes = getResponseExample(resp, now);
+    if (respRes?.example !== undefined && respRes?.example !== null) {
+      responses.push({
+        code,
+        label: `Response ${code}${resp?.description ? ` – ${String(resp.description).replace(/\s+/g, " ").trim()}` : ""} – Example`,
+        text: asJsonBlockString(respRes.example),
+      });
     }
+  }
+
+  return {
+    method: ep.method.toUpperCase(),
+    server: firstServer(doc),
+    path: ep.path,
+    ...(ep.operationId ? { operationId: ep.operationId } : {}),
+    headers,
+    query,
+    pathParams,
+    body,
+    responses,
+  };
+};
+
+const endpointToVoidenFileContent = (ep: EndpointNode, snapshot: OperationSnapshot, activeSource: string): string => {
+  const helpers = getVoidenApiHelpers();
+  const blocks: any[] = [];
+
+  blocks.push({
+    type: "openapispecLink",
+    attrs: {
+      uid: makeUid(),
+      filePath: activeSource,
+      filename: activeSource.split("/").pop(),
+      isExternal: /^https?:\/\//i.test(activeSource),
+      operation: operationKey(snapshot),
+      operationId: snapshot.operationId ?? null,
+    },
+  });
+
+  blocks.push({
+    type: "request",
+    attrs: { uid: makeUid() },
+    content: [
+      {
+        type: "method",
+        attrs: { uid: makeUid(), method: snapshot.method, importedFrom: "", visible: true },
+        content: snapshot.method, // string
+      },
+      { type: "url", attrs: { uid: makeUid() }, content: `${snapshot.server}${snapshot.path}` }, // string
+    ],
+  });
+
+  if (snapshot.headers.length) blocks.push(helpers.createHeadersTableNode(snapshot.headers));
+  if (snapshot.query.length) blocks.push(helpers.createQueryTableNode(snapshot.query));
+  if (snapshot.pathParams.length) blocks.push(helpers.createPathParamsTableNode(snapshot.pathParams));
+
+  const body = snapshot.body;
+  if (body?.kind === "multipart") blocks.push(helpers.createMultipartTableNode(body.rows));
+  else if (body?.kind === "urlencoded") blocks.push(helpers.createUrlTableNode(body.rows));
+  else if (body?.kind === "file") blocks.push({ type: "restFile", attrs: { uid: makeUid(), fieldName: "file" } });
+  else if (body) {
+    blocks.push({
+      type: { json: "json_body", xml: "xml_body", yaml: "yml_body" }[body.kind],
+      attrs: { uid: makeUid(), importedFrom: "", contentType: body.contentType, body: body.text },
+    });
+  }
+
+  for (const response of snapshot.responses) {
+    // The block writer reads a paragraph's `text`; a plain string in `content` is dropped.
+    blocks.push({ type: "paragraph", text: escapeMarkdown(response.label) });
+    blocks.push({ type: "inline-json", text: response.text });
   }
 
   const title = ep.summary || ep.operationId || `${ep.method.toUpperCase()} ${ep.path}`;
   return helpers.convertBlocksToVoidFile(title, blocks);
+};
+
+/** The file name an operation is imported under. */
+export const requestFileName = (ep: { method: string; path: string }): string => {
+  const safePath = ep.path.replace(/[^\w/-]+/g, "").replace(/\//g, "_") || "root";
+  return `${ep.method}_${safePath}.void`.replace("__", "_");
 };
 
 export function sanitizeName(name: string): string {
@@ -716,8 +757,7 @@ export const getFilesExists = async (activeProject?: string, rootFolderName?: st
       const tagPath = `${rootPath}/${tagFolder}`;
       const alreadExistsTag = await electronApi!.files!.getDirectoryExist(rootPath, tagFolder);
       if (alreadExistsTag) {
-        const safePath = ep.path.replace(/[^\w/-]+/g, "").replace(/\//g, "_") || "root";
-        const fileName = `${ep.method}_${safePath}.void`.replace('__', '_');
+        const fileName = requestFileName(ep);
 
         const alreadExistsFile = await electronApi!.files!.getFileExist(tagPath, fileName);
         if (alreadExistsFile) {
@@ -732,16 +772,31 @@ export const getFilesExists = async (activeProject?: string, rootFolderName?: st
   return false;
 };
 
+export type GenerateResult = {
+  /** Absolute import folder, or undefined when tabs were opened instead of files. */
+  rootPath?: string;
+  written: Array<{ snapshot: OperationSnapshot; sampledAt: string }>;
+};
+
 export const generateSelected = async (
   context: PluginContext,
   doc: OpenAPIDocument,
   endpoints: EndpointNode[],
   activeSource:string,
   onProgress?: (current: number, total: number) => void,
-  opts?: { activeProject?: string; rootFolderName?: string; pickedOverwrite?: number },
-) => {
+  opts?: {
+    activeProject?: string;
+    rootFolderName?: string;
+    pickedOverwrite?: number;
+    /** Existing import folder (absolute) to add to, instead of one named after rootFolderName. */
+    rootPath?: string;
+    /** Pick a free file name instead of replacing an existing file. */
+    keepExisting?: boolean;
+  },
+): Promise<GenerateResult> => {
   const electronApi = (window as any).electron;
   const createdTagFolders = new Set<string>();
+  const written: GenerateResult["written"] = [];
 
   // Prefer the value passed from the UI (like the Postman importer).
   let activeProject = opts?.activeProject;
@@ -760,10 +815,14 @@ export const generateSelected = async (
 
   // Create a predictable root folder (similar to the Postman importer flow)
   let rootFolderName = sanitizeName(opts?.rootFolderName || "openapi-import");
-  let rootPath = willWriteFiles ? `${activeProject}/${rootFolderName}` : undefined;
+  let rootPath = willWriteFiles ? opts?.rootPath ?? `${activeProject}/${rootFolderName}` : undefined;
 
   // Ensure folder structure
-  if (willWriteFiles && rootPath) {
+  if (willWriteFiles && rootPath && opts?.rootPath) {
+    if (!(await electronApi!.files!.getDirectoryExist(rootPath, "requests"))) {
+      await electronApi!.files!.createDirectory(rootPath, "requests");
+    }
+  } else if (willWriteFiles && rootPath) {
     // If not found or create new folder
     const alreadyExists = await electronApi!.files!.getDirectoryExist(activeProject!, rootFolderName);
     if (opts?.pickedOverwrite != 1 || !alreadyExists) {
@@ -784,7 +843,9 @@ export const generateSelected = async (
   let i = 0;
   for (const ep of endpoints) {
     try {
-      const md = await endpointToVoidenFileContent(ep, doc,activeSource);
+      const sampledAt = new Date().toISOString();
+      const snapshot = buildOperationSnapshot(ep, doc, sampledAt);
+      const md = endpointToVoidenFileContent(ep, snapshot, activeSource);
 
       if (willWriteFiles && rootPath) {
         const tagFolder = sanitizeName(ep.tag || "untagged");
@@ -803,12 +864,17 @@ export const generateSelected = async (
           createdTagFolders.add(tagFolder);
         }
 
-        // Use .void (this matters)
-        const safePath = ep.path.replace(/[^\w/-]+/g, "").replace(/\//g, "_") || "root";
-        const fileName = `${ep.method}_${safePath}.void`.replace('__', '_');
-        const filePath = `${tagPath}/${fileName}`;
+        const fileName = requestFileName(ep);
+        let filePath = `${tagPath}/${fileName}`;
+        // Sync adds endpoints next to existing requests and must never replace one.
+        if (opts?.keepExisting) {
+          for (let n = 1; await electronApi!.files!.getFileExist(tagPath, filePath.slice(tagPath.length + 1)); n++) {
+            filePath = `${tagPath}/${fileName.replace(/\.void$/, `-${n}.void`)}`;
+          }
+        }
 
         await electronApi!.files!.write(filePath, md);
+        written.push({ snapshot, sampledAt });
       } else {
         // No active project – fallback to opening tabs
         await context.openVoidenTab(ep.summary || ep.operationId || `${ep.method.toUpperCase()} ${ep.path}`, md, { readOnly: false });
@@ -820,4 +886,6 @@ export const generateSelected = async (
       onProgress?.(i, endpoints.length);
     }
   }
+
+  return { rootPath, written };
 };

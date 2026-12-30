@@ -13,6 +13,10 @@ import {
   getJsonMockResponse,
   pickBestContent,
 } from "../utils/converter";
+import { SyncPanel } from "./SyncPanel";
+import { createSyncIO } from "../sync/appIO";
+import { recordImport } from "../sync/apply";
+import { indexOperations } from "../sync/plan";
 
 type Props = { context: ExtendedPluginContextExplicit };
 import "../openapi-plugin.css";
@@ -108,6 +112,7 @@ export const OpenAPIImportPanel: React.FC<Props> = ({ context }) => {
   const [activeSource,setActiveSource] = useState("");
 
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [importCount, setImportCount] = useState(0);
 
   // read active editor
   const readActiveEditorText = useCallback(() => {
@@ -295,12 +300,17 @@ export const OpenAPIImportPanel: React.FC<Props> = ({ context }) => {
       setProgress({ current: 0, total: chosen.length });
 
       try {
-        await generateSelected(context, doc, chosen,activeSource, (current, total) => setProgress({ current, total }),{
+        const generated = await generateSelected(context, doc, chosen,activeSource, (current, total) => setProgress({ current, total }),{
           activeProject,
           rootFolderName,
           pickedOverwrite,
         });
+        // Remembered so a later sync can tell the user's edits from spec changes.
+        await recordImport(createSyncIO(context, doc, activeSource, activeProject), indexOperations(doc, flatEndpoints, activeSource), generated);
+      } catch (e) {
+        console.error("[openapi-import] import failed", e);
       } finally {
+        setImportCount((n) => n + 1);
         setBusy(false);
         setIsSaved(true);
         setTimeout(() => {
@@ -308,7 +318,7 @@ export const OpenAPIImportPanel: React.FC<Props> = ({ context }) => {
         }, 3000);
       }
     },
-    [context, doc, flatEndpoints, selected, activeProject, apiInfo.title, apiInfo.version],
+    [context, doc, flatEndpoints, selected, activeProject, activeSource, apiInfo.title, apiInfo.version],
   );
 
   // mount + event wiring
@@ -535,7 +545,18 @@ export const OpenAPIImportPanel: React.FC<Props> = ({ context }) => {
         {/* RIGHT */}
         <div className="border-l border-border flex flex-col min-w-0 h-full overflow-hidden">
           {/* Scrollable content area */}
-          <div className="flex-1 overflow-auto p-3" />
+          <div className="flex-1 overflow-auto p-3">
+            {doc && (
+              <SyncPanel
+                context={context}
+                doc={doc}
+                endpoints={flatEndpoints}
+                activeProject={activeProject}
+                activeSource={activeSource}
+                version={importCount}
+              />
+            )}
+          </div>
 
           {/* Footer — always pinned to bottom */}
           <div className="flex-shrink-0 border-t border-border px-3 py-2 flex items-center justify-between gap-3">
@@ -569,6 +590,7 @@ export const OpenAPIImportPanel: React.FC<Props> = ({ context }) => {
               {/* Body */}
               <div className="px-4 py-3 text-sm space-y-4">
                 <p className="text-text">The target files already exists. Do you want to overwrite it or create a new folder?</p>
+                <p className="text-comment">Overwriting replaces your scripts, assertions and notes. To keep them, close this and use Sync changes instead.</p>
 
                 <div className="flex items-center justify-center gap-4">
                   <button
